@@ -1,5 +1,5 @@
 /**
- * 25 事件 handler 全量测试。
+ * 26 事件 handler 全量测试。
  *
  * 每个 handler 至少 1 happy + 1 failure 用例；重依赖经 setCustomLibs /
  * setLibImporter 替身注入（无真实密钥、无真实网络—— 停机协议不触发）。
@@ -520,6 +520,42 @@ describe("COUNTER_GET / GET_COMMENTS_COUNT / GET_RECENT_COMMENTS", () => {
   });
 });
 
+describe("GET_TOTAL_COMMENTS_COUNT", () => {
+  it("failure：SHOW_TOTAL_COUNT 缺省关闭 → FAIL 且不带 data", async () => {
+    await seed({});
+    const res = await post({ event: "GET_TOTAL_COMMENTS_COUNT" });
+    expect(res.body.code).toBe(RES_CODE.FAIL);
+    expect(res.body.message).toBe("全站评论总数接口未开启");
+    expect(res.body).not.toHaveProperty("data");
+    // 只有字符串 "true" 才算开启
+    await adapters.database.saveConfig({ SHOW_TOTAL_COUNT: "false" });
+    const off = await post({ event: "GET_TOTAL_COMMENTS_COUNT" });
+    expect(off.body.code).toBe(RES_CODE.FAIL);
+    expect(off.body).not.toHaveProperty("data");
+  });
+
+  it("happy：开启后跨页面统计，不含回复；垃圾不计", async () => {
+    await adapters.database.saveConfig({ SHOW_TOTAL_COUNT: "true" });
+    const id = await seed({ url: "/post/1" });
+    await seed({ url: "/post/2" });
+    await seed({ url: "/post/2", rid: id });
+    await seed({ url: "/post/3", isSpam: true });
+    const res = await post({ event: "GET_TOTAL_COMMENTS_COUNT" });
+    expect(res.body.code).toBe(RES_CODE.SUCCESS);
+    expect(res.body.data).toBe(2);
+  });
+
+  it("happy：includeReply 时计入回复（垃圾回复仍不计）", async () => {
+    await adapters.database.saveConfig({ SHOW_TOTAL_COUNT: "true" });
+    const id = await seed({ url: "/post/1" });
+    await seed({ url: "/post/1", rid: id });
+    await seed({ url: "/post/1", rid: id, isSpam: true });
+    const res = await post({ event: "GET_TOTAL_COMMENTS_COUNT", includeReply: true });
+    expect(res.body.code).toBe(RES_CODE.SUCCESS);
+    expect(res.body.data).toBe(2);
+  });
+});
+
 describe("SET_PASSWORD / GET_PASSWORD_STATUS / LOGIN", () => {
   it("happy：设置密码 → 状态为已设置 → 正确密码登录 → 错误密码 PASS_NOT_MATCH", async () => {
     // 先清掉预置密码验证「无密码可直接设置」
@@ -553,6 +589,25 @@ describe("GET_CONFIG / GET_CONFIG_FOR_ADMIN / SET_CONFIG", () => {
     expect((res.body.config as Record<string, unknown>).SITE_NAME).toBe("测试站");
     expect(JSON.stringify(res.body.config)).not.toContain("secret");
     expect((res.body.config as Record<string, unknown>).SHOW_IMAGE).toBe("true");
+  });
+
+  it("Cap：保存 WASM 地址后仅对 Cap 公开；清空后不再下发", async () => {
+    const url = "https://cdn.example.com/cap_wasm_bg.wasm";
+    const saved = await postAdmin({
+      event: "SET_CONFIG",
+      config: { CAPTCHA_PROVIDER: "Cap", CAP_WASM_URL: ` ${url} ` },
+    });
+    expect(saved.body.code).toBe(0);
+    expect((await post({ event: "GET_CONFIG" })).body.config).toMatchObject({
+      CAP_BUILTIN: true,
+      CAP_WASM_URL: url,
+    });
+    await postAdmin({ event: "SET_CONFIG", config: { CAPTCHA_PROVIDER: "Geetest" } });
+    expect((await post({ event: "GET_CONFIG" })).body.config).not.toHaveProperty("CAP_WASM_URL");
+    await postAdmin({ event: "SET_CONFIG", config: { CAPTCHA_PROVIDER: "Cap", CAP_WASM_URL: "" } });
+    expect((await post({ event: "GET_CONFIG" })).body.config).not.toHaveProperty("CAP_WASM_URL");
+    const invalid = await postAdmin({ event: "SET_CONFIG", config: { CAP_WASM_URL: "not a URL" } });
+    expect(invalid.body.code).toBe(RES_CODE.FAIL);
   });
 
   it("admin happy/failure：全量配置摘除 CREDENTIALS；未登录 NEED_LOGIN", async () => {
